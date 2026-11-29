@@ -434,3 +434,34 @@ RuntimeError: element 0 of tensors does not require grad and does not have a gra
 结论：1032 的 `torch.softmax` 是"参考语义区里的禁用符号"这一**唯一**残留；其余 65 道的脚手架违规全部位于
 锚点内。以后新增题目时，第 7 步本地验证应补一条断言：**脚手架在无任何编辑的情况下，锚点外不得命中审计规则**。
 复现脚本：`.tmp_audit/scaffold_audit_sweep.py`（仓库外，证据不入库）。
+
+## 缺陷 5（2026-11-29）：编译错误被截到前 200 字符，DebugAgent 看不见真正的报错
+
+**位置**：上游 `src/kernelbench/eval.py` 的 `register_and_format_exception(..., truncate=True, max_length=200)`。
+
+**现象**：HIP（cuda）轨上个别题 10/10 候选全部 `cuda_compile_error`，而 `debug_attempts` 只有 1（甚至 0）——
+DebugAgent 一轮都没修好。查存档发现它拿到的 `runtime_error` 只有：
+
+```
+Error building extension 'pyramidkernel_cuda_l1_p97_403c3cf219e6': [1/3] c++ -MMD -MF main.o.d -DTORCH_EXTENSION_NAME=...
+```
+
+**ninja 把 hipcc 的报错打在最后**，截前 200 字符正好把 `error:` 行全丢掉。
+
+**实证（重放编译，不调 LLM）**：把 `run.json` 里保存的候选代码重新 `load_inline`，拿到真实报错：
+
+| 题 | 真实报错 | 候选代码的写法 |
+|---|---|---|
+| L1 `97_ScaledDotProductAttention` | `cuda.hip:116:14: error: no matching function for call to 'max'` | `p.rank = ::max({Q.dim(), K.dim(), V.dim()}) - 2;`（缺 `std::`；`initializer_list` 重载不存在于全局命名空间） |
+| L2 `30_Gemm_GroupNorm_Hardtanh` | `type 'acc_type<double,true>' (aka 'double') cannot be used prior to '::'` / `unknown type name 'acc_t'` | `using acc_t = typename at::acc_type<scalar_t, true>::type;`（`at::acc_type<T,true>` 本身就是类型，没有 `::type`） |
+
+两条都是**普通 C++ 写错**（不是 ROCm 特有），且模型分别在 9 个 / 7 个不同代码版本里反复写同一个错法——
+所以只要 DebugAgent 能看到 `error:` 行，这类失败是可修的。
+
+**修复**：`register_and_format_exception` 的截断改为"优先保留所有含 `error:` / `fatal error` /
+`undefined reference` 的行，否则保留首 120 + 尾部"，`max_length` 从 200 提到 1500。
+
+**为什么这条重要**：它把"候选能力"和"框架反馈质量"混在一起。修前 L1 HIP 99/100、L2 HIP 98/99，
+这两个格子看起来是"模型写不出 HIP kernel"；修后必须重跑才能判断到底是模型不行还是它没看到报错。
+凡引用"某轨编译不过"的结论，先确认这条补丁在不在。
+
