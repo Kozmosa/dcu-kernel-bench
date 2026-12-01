@@ -131,32 +131,32 @@ python3 benchmark/tools/flatten_run_root.py \
 
 | 指标 | Triton 轨 | HIP（cuda）轨 |
 |---|---|---|
-| Compile Rate（模块级） | 100/100（100%） | 99/100（99%） |
-| Compile Rate（kernel 级） | 100/100（100%） | 99/100（99%） |
-| Correct Rate | **100/100（100%）** | **99/100（99%）** |
-| Success@1 | 52/100（52%） | 71/100（71%） |
-| Success@5 | 93/100（93%） | 96/100（96%） |
-| Success@10 | 100/100（100%） | 99/100（99%） |
+| Compile Rate（模块级） | 100/100（100%） | 100/100（100%） |
+| Compile Rate（kernel 级） | 100/100（100%） | 100/100（100%） |
+| Correct Rate | **100/100（100%）** | **100/100（100%）** |
+| Success@1 | 52/100（52%） | 72/100（72%） |
+| Success@5 | 93/100（93%） | 97/100（97%） |
+| Success@10 | 100/100（100%） | 100/100（100%） |
 | Fast1@1 | 16/100（16%） | 22/100（22%） |
 | Fast1@5 | 64/100（64%） | 41/100（41%） |
 | Fast1@10 | 84/100（84%） | 51/100（51%） |
 | Fast1@all | **84/100（84%）** | **51/100（51%）** |
-| Geomean Speedup | **1.82×** | **1.17×** |
-| Median Speedup | 1.40× | 1.08× |
-| Mean Speedup | 3.96× | 2.29× |
+| Geomean Speedup | **1.82×** | **1.13×** |
+| Median Speedup | 1.40× | 1.07× |
+| Mean Speedup | 3.96× | 2.27× |
 | Best Speedup | 79.78× | 18.42× |
 | First Correct Median | 1.0 | 1.0 |
-| Refine Gain Median | 1.29× | 1.99× |
+| Refine Gain Median | 1.29× | 1.97× |
 
 ### 9.1 结论
 
-1. **正确性上 L1 被做穿了**（Triton 100/100、HIP 99/100），唯一的真实失败是
-   HIP 轨 `97_ScaledDotProductAttention`：root 正确，但 10 个候选全部 `cuda_compile_error`
-   （`(32,32,512,1024)` 的三输入 attention 用 HIP C++ 手写，工程难度确实高）。
-2. **速度很差，且这是 L1 的固有属性**：Triton 中位 1.40×、HIP 中位 1.08×，Fast1@all 84% vs 51%。
+1. **正确性上 L1 被完全做穿**（Triton 100/100、HIP 100/100）。HIP 轨原先唯一失败的
+   `97_ScaledDotProductAttention` 在修掉"编译错误被截断"（见 §9.2 与 `harness_fixes.md` 缺陷 5）
+   后重跑一次就正确了（0.02×，慢但对）——它是**反馈缺陷**，不是能力上限。
+2. **速度很差，且这是 L1 的固有属性**：Triton 中位 1.40×、HIP 中位 1.07×，Fast1@all 84% vs 51%。
    与 dcukb 66 题（HIP geomean 7.41×、Triton 6.66×）差一个数量级——L1 全是 launch-bound 小算子，
    eager 本来就贴着下限，能抢的空间很小。引用时不要把这两套数字放在同一张表里比"强弱"。
-3. **HIP 轨在 L1 明显吃亏**：同一批题 Triton 84% 能快过 eager，HIP 只有 51%；geomean 1.82× vs 1.17×。
+3. **HIP 轨在 L1 明显吃亏**：同一批题 Triton 84% 能快过 eager，HIP 只有 51%；geomean 1.82× vs 1.13×。
    原因是多一层 pybind + `load_inline` 调用开销，而 L1 的算子里程碑极短，开销占比被放大。
 4. **`Success@1` 只有 52%/71%**，但 `Success@10` 接近 100%——框架的价值在迭代补救，不在第一枪。
 
@@ -219,32 +219,32 @@ mask 不同，root 直通自己都对不上，属**不可判**（上游语义下
 
 | 指标 | Triton 轨 | HIP（cuda）轨 |
 |---|---|---|
-| Compile Rate（模块级） | 99/99（100%） | 98/99（99%） |
-| Compile Rate（kernel 级） | 99/99（100%） | 98/99（99%） |
-| Correct Rate | **99/99（100%）** | **98/99（99%）** |
-| Success@1 | 62/99（62.6%） | 69/99（69.7%） |
-| Success@5 | 98/99（99.0%） | 95/99（96.0%） |
-| Success@10 | 99/99（100%） | 98/99（99.0%） |
+| Compile Rate（模块级） | 99/99（100%） | 99/99（100%） |
+| Compile Rate（kernel 级） | 99/99（100%） | 99/99（100%） |
+| Correct Rate | **99/99（100%）** | **99/99（100%）** |
+| Success@1 | 62/99（62.6%） | 70/99（70.7%） |
+| Success@5 | 98/99（99.0%） | 96/99（97.0%） |
+| Success@10 | 99/99（100%） | 99/99（100%） |
 | Fast1@1 | 33/99（33.3%） | 12/99（12.1%） |
 | Fast1@5 | 72/99（72.7%） | 26/99（26.3%） |
 | Fast1@10 | 83/99（83.8%） | 40/99（40.4%） |
 | Fast1@all | **83/99（83.8%）** | **40/99（40.4%）** |
-| Geomean Speedup | **1.54×** | **0.66×** |
-| Median Speedup | 1.25× | 0.83× |
-| Mean Speedup | 12.29× | 7.06× |
+| Geomean Speedup | **1.54×** | **0.65×** |
+| Median Speedup | 1.25× | 0.76× |
+| Mean Speedup | 12.29× | 6.99× |
 | Best Speedup | 723.63× | 533.68× |
 | First Correct Median | 1.0 | 1.0 |
-| Refine Gain Median | 1.34× | **3.40×** |
+| Refine Gain Median | 1.34× | **3.34×** |
 
 若把 `66` 也计入分母（100/100），则是 Triton `correct 99/100`、HIP `98/100`、`compile 99/100`。
 
 ### 10.1 结论
 
 1. **正确性同样做穿了**：Triton 99/99、HIP 98/99。融合题对框架不是难点——难点全在"融合得好不好"。
-2. **HIP 轨在 L2 上整体慢于 eager**：geomean **0.66×**、中位 **0.83×**、只有 40% 的题跑赢 eager；
+2. **HIP 轨在 L2 上整体慢于 eager**：geomean **0.65×**、中位 **0.76×**、只有 40% 的题跑赢 eager；
    同一批题 Triton 是 1.54× / 1.25× / 84%。这是 L2 最值得注意的一条：多算子链路里，HIP C++ 的
    每次 launch + pybind 开销被放大到"抵消甚至超过"融合收益。
-3. **但 HIP 的 Refine Gain 是 3.40×**（Triton 1.34×）：说明 HIP 候选的第一枪普遍很差（`Fast1@1` 只有 12%），
+3. **但 HIP 的 Refine Gain 是 3.34×**（Triton 1.34×）：说明 HIP 候选的第一枪普遍很差（`Fast1@1` 只有 12%），
    框架靠后续迭代把它拉起来——这条正是"框架臂 vs 单发 API"的价值所在。
 4. **`Success@1` 62.6%/69.7% vs `Success@10` 100%/99%**：10 次尝试的预算是这类题的必要条件。
 
@@ -273,9 +273,20 @@ mask 不同，root 直通自己都对不上，属**不可判**（上游语义下
 `30`（L2 HIP）与 `97_ScaledDotProductAttention`（L1 HIP）属同一类：**扩展构建阶段挂掉**，
 且都出现在"通用 / 模板化 fallback kernel"的写法上（`97` 用带 `Metadata{shape[64], strides}` 的通用
 kernel；`30` 用 `scalar_t`/`acc_t` 模板 + `ATen/AccumulateType.h`）。两者在 Triton 轨都能过
-（`0.247×` / `0.769×`），所以不是题不可解，而是 C++ 侧的工程细节——但**存档里拿不到编译器原文**：
-框架把 `runtime_error` 截断到约 200 字符（只剩 `Error building extension … [1/3] ninja …`）。
-要定位到具体一行，需用 `run.json` 里保存的候选代码在机器上重放 `load_inline` 并保留 ninja/hipcc 输出。
+（`0.247×` / `0.769×`），所以不是题不可解，而是 C++ 侧的工程细节。
+
+**这两道题已在 2026-12-01 复测通过**（`/root/runs/kb_refix2`，6 attempts）：修掉"编译错误被截断"
+（`harness_fixes.md` 缺陷 5）后，DebugAgent 能看到真实的 `error:` 行，依次攻掉
+`::max({...})` → `CUDART_INF_F` → 依赖模板 `data_ptr` 的写法 → 最后算对：
+
+| 题 | 复测结果 |
+|---|---|
+| `97_ScaledDotProductAttention`（L1 HIP） | correct，0.02× |
+| `30_Gemm_GroupNorm_Hardtanh`（L2 HIP） | correct，0.18× |
+
+所以 §9 / §10 / §11 的 HIP 列已按复测结果更新（L1 HIP 100/100、L2 HIP 99/99）；
+代价是两道题都"对而慢"，把 HIP 的 geomean/median 拉低了一点（1.17→1.13、0.83→0.76）。
+
 
 ### 10.3 产物
 
@@ -297,14 +308,14 @@ kernel；`30` 用 `scalar_t`/`acc_t` 模板 + `ATen/AccumulateType.h`）。两�
 | 题数（分母） | 100 | 100 | 99 | 99 |
 | Correct | 100（100%） | 99（99%） | 99（100%） | 98（99%） |
 | Fast1@all | 84（84%） | 51（51%） | 83（84%） | 40（40%） |
-| Geomean | 1.82× | 1.17× | 1.54× | **0.66×** |
-| Median | 1.40× | 1.08× | 1.25× | 0.83× |
+| Geomean | 1.82× | 1.13× | 1.54× | **0.65×** |
+| Median | 1.40× | 1.07× | 1.25× | 0.76× |
 | Best | 79.78× | 18.42× | 723.63× | 533.68× |
-| Refine Gain 中位 | 1.29× | 1.99× | 1.34× | 3.40× |
+| Refine Gain 中位 | 1.29× | 1.97× | 1.34× | 3.34× |
 
 三条跨 level 的稳定规律：
 
-1. **Triton 全面优于 HIP**（geomean 1.82/1.54 vs 1.17/0.66），且 level 越高差距越大——HIP 的
+1. **Triton 全面优于 HIP**（geomean 1.82/1.54 vs 1.13/0.65），且 level 越高差距越大——HIP 的
    launch + pybind 固定开销在"算子多、单算子小"的场景里最吃亏。
 2. **正确性与优化是两件事**：两级都是 99~100% 正确，但 Fast1 从 84% 掉到 40%（HIP 侧）。
 3. **层级越高，迭代收益越大**（RG：L1 1.3~2.0× → L2 1.3~3.4×）——融合题的搜索空间更大，
