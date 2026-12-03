@@ -495,3 +495,28 @@ root 与所有候选的日志都是 `paper_eval_error: cannot unpack non-iterabl
 
 **7c 显存闸门**：并发路数原来只能靠猜。新增 `GPU_GUARD_GIB`：每次拉起新分片前读 `rocm-smi`
 的剩余显存，低于阈值就等（L3 尾巴用 22 GiB，8 路并发、全程零 OOM）。
+
+## 缺陷 8（2026-12-04）：L4（真实预训练模型）暴露的三类问题
+
+L4 的 20 题是 HuggingFace 真模型（GPT-Neo/OPT/GPT-2/BART/BigBird/Reformer/ELECTRA）。
+它们的失败模式和 L1~L3 完全不同，一次跑出三类问题：
+
+**8a 参考实现缺 Python 包（与缺陷 6 同源，但换了个包）**：`transformers` 读 HF config/权重时，
+4 题（bigbird ×3、reformer ×1）因 `hf-mirror.com` 超时/503 失败 → 参考加载为 `None` → root 必负。
+`HF_HUB_TIMEOUT/HF_HUB_ETAG_TIMEOUT/HF_HUB_DOWNLOAD_TIMEOUT` 从默认 10 s 提到 180 s 后全部拉通；
+另补装 `accelerate`（1.16.0）与 `sentencepiece`（0.2.3）。
+**教训**：跑 L4 前必须做"逐题加载 + 逐题跑一次 forward"的体检，否则 10 次尝试全白烧。
+
+**8b 脚手架丢失 `import torch.nn as nn`**：`gpt-neo-2.7B` 系列的 root 报
+`compilation_error: name 'nn' is not defined`——脚手架只剩 23 行，`ModelNew` 里用了 `nn.` 但没有 import。
+触发条件：参考实现的 class 体几乎全在 `__init__` 里（L4 的 HF 包装题都是这种形状），
+L1~L3 的"计算写在 forward 里"的题不会触发。**建议**：脚手架模板无条件输出
+`import torch` / `import torch.nn as nn`（幂等去重），别指望"参考实现里有没有 nn"。
+
+**8c 单卡容量不足 ≠ 能力不足**：8 题（gpt-neo-2.7B ×3、opt-1p3b ×2、bigbird_bs1024、
+bart-large_bs1024、gpt2_bs1024）**连 1 路串行跑、显存闸门 30 GiB 都会 root OOM**。
+预检单模型单次 forward 只有 7~24 GiB，但评测链路同时驻留：参考模型 + 候选模型 +
+参考计时再加载的一份参考 + 输入 + 两份输出（`1024×32×50257` logits 一份就 6.6 GB）→ 远超 64 GiB。
+这 8 题标为"单卡不可行"从分母剔除；要跑需要 ≥80 GB 显存，或改评测链路复用同一份参考实例。
+**顺带**：显存闸门只在"拉起进程"时检查余量，模型是在进程启动后才加载的，
+所以 4 路同时起仍会撞车——**大模型任务必须靠"路数上限"而不是闸门来限流**。
