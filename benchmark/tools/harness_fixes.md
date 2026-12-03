@@ -465,3 +465,33 @@ Error building extension 'pyramidkernel_cuda_l1_p97_403c3cf219e6': [1/3] c++ -MM
 这两个格子看起来是"模型写不出 HIP kernel"；修后必须重跑才能判断到底是模型不行还是它没看到报错。
 凡引用"某轨编译不过"的结论，先确认这条补丁在不在。
 
+
+## 缺陷 6（2026-12-03）：参考实现缺 Python 依赖，root 直接变 None
+
+**现象**：L3 `48_Mamba2ReturnY` / `49_Mamba2ReturnFinalState` 两轨全部判负，`failure_type=typeerror`，
+root 与所有候选的日志都是 `paper_eval_error: cannot unpack non-iterable NoneType object`。
+
+**根因**：这两个参考实现的第 4 行是 `from einops import rearrange`，而机器上没装 `einops`。
+`load_original_model_and_inputs()` 捕获 ImportError 后返回 `None`，评测器随后
+`Model, get_init_inputs, get_inputs = load_...()` 解包 None → TypeError。
+
+**修复**：`pip install einops`（0.8.2）。装完两个参考都能加载，重跑 4/4 全对
+（Triton 1.002× / 0.355×，HIP 1.036× / 0.984×）。
+
+**教训**：上游 KernelBench 的部分题依赖第三方包（einops 等）。跑新 level 前应先做一次
+"参考实现能不能加载"的体检——把所有题文件逐个 `exec` 一遍，缺包会立刻暴露，
+而不是等到跑了 10 次尝试、烧掉一批 token 之后才发现 root 是 None。
+
+## 缺陷 7（2026-12-03）：改分片数会重跑已完成题；崩溃 core dump 撑爆镜像层
+
+**7a 分片数变更**：`done_aliases()` 原先只在**本分片目录**里找 `run.json`。4 片改 8 片时新分片目录是空的，
+已完成的题被判为未完成、全部重跑（实测会多跑 24 题）。改为在**同一条轨的所有分片目录**里找
+（`ROOT.glob(f"*_{track}_s*/{alias}_l{L}_p{P}/run.json")`），改分片数只影响"谁跑剩下的题"。
+
+**7b core dump**：HIP 侧进程崩溃会在工作目录留 4~4.6 GB 的 `core.*`。L3 一轮攒了 **11 个、共 46.7 GB**，
+直接把平台镜像层顶到 24.8 GB（限额 15 GB）。处置：启动看护器时 `ulimit -c 0`，收尾时
+`find / -xdev -name "core.*" -size +100M -delete`。同批还清了 `~/.cache/torch_extensions`（3.2 GB）
+与 `~/.triton`（1.6 GB）——这两个可重建，但清了之后头几题会重新编译。
+
+**7c 显存闸门**：并发路数原来只能靠猜。新增 `GPU_GUARD_GIB`：每次拉起新分片前读 `rocm-smi`
+的剩余显存，低于阈值就等（L3 尾巴用 22 GiB，8 路并发、全程零 OOM）。

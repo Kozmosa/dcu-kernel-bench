@@ -62,6 +62,9 @@ MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT_SHARDS", "0"))
 # 同一个进程连着跑多题，VRAM 一路涨（2026-11-25 实测 3 个分片占满 61 GiB，而进程 RSS 只有 2.4 GiB
 # 各——显存都在 device 侧没释放），最后 OOM 把样本打脏。每题换一个进程即可复位。
 TASKS_PER_LAUNCH = int(os.environ.get("TASKS_PER_LAUNCH", "0"))
+# 显存闸门：拉起新分片前先看剩余显存，低于这个值就等（0=不检查）。
+# 单卡 64 GiB 上每个分片峰值 6~10 GiB，只靠并发上限是猜，靠它才能真不 OOM。
+GPU_GUARD_GIB = float(os.environ.get("GPU_GUARD_GIB", "0"))
 CGROUP_CURRENT = pathlib.Path("/sys/fs/cgroup/memory.current")
 CGROUP_V1_CURRENT = pathlib.Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
 CGROUP_V1_LIMIT = pathlib.Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
@@ -100,6 +103,24 @@ def memory_limit_gib() -> float:
     return value / 2 ** 30 if value < 2 ** 60 else 0.0
 
 
+def gpu_free_gib() -> float:
+    """显存余量（rocm-smi）。拿不到就返回 -1（表示未知，不做拦截）。"""
+    try:
+        out = subprocess.run(["rocm-smi", "--showmeminfo", "vram"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:  # noqa: BLE001
+        return -1.0
+    total = used = None
+    for line in out.splitlines():
+        if "vram Total Memory" in line:
+            total = int(line.rsplit(":", 1)[-1].strip())
+        elif "vram Total Used Memory" in line:
+            used = int(line.rsplit(":", 1)[-1].strip())
+    if total is None or used is None:
+        return -1.0
+    return (total - used) / 1024.0
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -127,13 +148,25 @@ def shard_pid(out_dir: pathlib.Path):
     return pid if "run-kernelbench-batch" in cmdline else None
 
 
-def done_aliases(out_dir: pathlib.Path, tasks: list[dict]) -> set:
+def done_aliases(out_dir: pathlib.Path, tasks: list[dict], track: str = "") -> set:
+    """某题是否已完成。
+
+    判据是**全局**的：`<ROOT>/<任意分片目录>/<alias>_l<L>_p<P>/run.json` 存在即算完成。
+    只在 out_dir 里找会有个坑——改分片数（例如 4 片→8 片）后，新分片目录是空的，
+    已完成的题会被全部重跑。全局扫描后，改分片数只影响"谁来跑剩下的题"。
+    """
     done = set()
-    if not out_dir.is_dir():
-        return done
     for task in tasks:
         rel = "%s_l%s_p%s" % (task["alias"], task["level"], task["problem_id"])
         if (out_dir / rel / "run.json").exists():
+            done.add(task["alias"])
+            continue
+        pattern = f"*_{track}_s*/{rel}/run.json" if track else f"*/{rel}/run.json"
+        try:
+            hit = next(iter(ROOT.glob(pattern)), None)
+        except OSError:
+            hit = None
+        if hit is not None:
             done.add(task["alias"])
     return done
 
@@ -219,7 +252,7 @@ def main() -> int:
             manifest = item["manifest"]
             out_dir = item["out"]
             tasks = json.loads(manifest.read_text(encoding="utf-8"))["tasks"]
-            done = done_aliases(out_dir, tasks)
+            done = done_aliases(out_dir, tasks, item["track"])
             remaining = [t for t in tasks if t["alias"] not in done]
             item["done"] = len(done)
             item["total"] = len(tasks)
@@ -254,6 +287,12 @@ def main() -> int:
                 print("[%s] 内存 %.1f GiB 已超过闸门 %.1f GiB，暂缓启动 %s"
                       % (now(), used, MEM_GUARD_GIB, name), flush=True)
                 continue
+            if GPU_GUARD_GIB:
+                gfree = gpu_free_gib()
+                if gfree >= 0 and gfree < GPU_GUARD_GIB:
+                    print("[%s] 显存余 %.1f GiB 低于闸门 %.1f GiB，暂缓启动 %s"
+                          % (now(), gfree, GPU_GUARD_GIB, name), flush=True)
+                    continue
             resume = MANIFESTS / ("run_%s.json" % name)
             batch = remaining[:TASKS_PER_LAUNCH] if TASKS_PER_LAUNCH else remaining
             resume.write_text(json.dumps({

@@ -34,6 +34,7 @@
 | HIP 编译 | `PYTORCH_ROCM_ARCH=gfx928`（否则每个候选按 5 个架构编译，慢 5×） |
 | 评测超时 | `STARK_PAPER_EVAL_TIMEOUT_SECONDS=900`（240s 对 hipcc 太紧） |
 | int-cast 补丁 | `eval.py::_process_input_tensor` 与 `timing.py::measure_ref_program_time` 两处改成"只 cast 浮点张量"，否则带整数索引的题（如 `95_CrossEntropyLoss`）恒判负、且拿不到 speedup（详见 §9.2） |
+| Python 依赖 | `pip install einops`。L3 的 `48_Mamba2ReturnY`/`49_Mamba2ReturnFinalState` 参考实现 import einops，缺包会让参考加载成 `None`（root 直接 typeerror，整题必负） |
 
 ## 3. 一条命令开跑
 
@@ -320,3 +321,90 @@ kernel；`30` 用 `scalar_t`/`acc_t` 模板 + `ATen/AccumulateType.h`）。两�
 2. **正确性与优化是两件事**：两级都是 99~100% 正确，但 Fast1 从 84% 掉到 40%（HIP 侧）。
 3. **层级越高，迭代收益越大**（RG：L1 1.3~2.0× → L2 1.3~3.4×）——融合题的搜索空间更大，
    框架的 Plan/Debug 循环才有发挥余地。
+
+---
+
+## 12. L3 实测结果（2026-12-03，双轨，100 个 task-run）
+
+L3 是**整块网络级**（MLP / AlexNet / ResNet / GoogleNet / SqueezeNet / Swin / Mamba2 等）。
+分母 **49/49**：剔除 `24_EfficientNetB2`（参考实现在 DCU 上非确定，见 §14）。
+
+| 指标 | Triton 轨 | HIP（cuda）轨 |
+|---|---|---|
+| Compile Rate（模块级） | 49/49（100%） | 49/49（100%） |
+| Compile Rate（kernel 级） | 49/49（100%） | 49/49（100%） |
+| Correct Rate | **49/49（100%）** | **49/49（100%）** |
+| Success@1 | 24/49（49.0%） | 32/49（65.3%） |
+| Success@5 | 49/49（100%） | 49/49（100%） |
+| Success@10 | 49/49（100%） | 49/49（100%） |
+| Fast1@1 | 8/49（16.3%） | 9/49（18.4%） |
+| Fast1@5 | 32/49（65.3%） | 24/49（49.0%） |
+| Fast1@10 | 32/49（65.3%） | 27/49（55.1%） |
+| Fast1@all | **32/49（65.3%）** | **27/49（55.1%）** |
+| Geomean Speedup | **1.17×** | **0.92×** |
+| Median Speedup | 1.01× | 1.00× |
+| Mean Speedup | 2.11× | 1.15× |
+| Best Speedup | 26.94× | 4.61× |
+| First Correct Median | 2.0 | 1.0 |
+| Refine Gain Median | 1.16× | 1.28× |
+
+### 12.1 结论
+
+1. **正确性到 L3 仍然是 100%**（两轨 49/49）——框架的瓶颈从来不是"写不对"。
+2. **速度已经贴着 eager**：Triton geomean 1.17×、HIP 0.92×，中位数都在 1.00~1.01×。
+   整网络级的耗时被真实算子图主导（大 conv/GEMM、访存密集），留给单 kernel 优化的空间被压缩；
+   Triton 仍更好，但相对优势从 L1 的 1.6× 收到 L3 的 1.27×。
+3. **HIP 的最差级别是 L2 而不是 L3**（geo 0.65 vs 0.92）：L2 是"多算子串联、每个算子都小"，
+   HIP 的 launch + pybind 固定开销被放大得最厉害；L3 单算子足够大，固定开销占比反而下降。
+4. **L3 更依赖迭代**：Triton 的 First Correct Median 是 **2.0**（L1/L2 均为 1.0），
+   整网络级第一枪很难对，靠 2~5 次尝试收敛。
+
+### 12.2 两个失败与处理
+
+| 题 | 现象 | 处理 |
+|---|---|---|
+| `48_Mamba2ReturnY` / `49_Mamba2ReturnFinalState`（两轨） | root 就是 `typeerror: cannot unpack non-iterable NoneType`——参考实现 `from einops import rearrange`，而机器上**没装 einops**，模块加载失败返回 `None` | `pip install einops`（0.8.2）后重跑：Triton 1.002× / 0.355×，HIP 1.036× / 0.984×，**4/4 全对** |
+| `24_EfficientNetB2`（两轨） | root 判负，`max_difference` 0.44~0.71（远超 1e-4） | 参考实现在 DCU 上**非确定**，不可判，从分母剔除（见 §14） |
+
+## 13. L1 / L2 / L3 三级并排
+
+同一口径：上游 KernelBench 语义、排除 root 候选、10 attempts、分母 `torch_eager`、同一台 K500SM_AI。
+
+| 指标 | L1 Triton | L1 HIP | L2 Triton | L2 HIP | L3 Triton | L3 HIP |
+|---|---|---|---|---|---|---|
+| 题数（分母） | 100 | 100 | 99 | 99 | 49 | 49 |
+| Compile（kernel 级） | 100% | 100% | 100% | 100% | 100% | 100% |
+| Correct | 100% | 100% | 100% | 100% | 100% | 100% |
+| Success@1 | 52% | 72% | 62.6% | 70.7% | 49.0% | 65.3% |
+| Fast1@all | 84% | 51% | 83.8% | 40.4% | 65.3% | 55.1% |
+| Geomean | 1.82× | 1.13× | 1.54× | 0.65× | 1.17× | 0.92× |
+| Median | 1.40× | 1.07× | 1.25× | 0.76× | 1.01× | 1.00× |
+| Mean | 3.96× | 2.27× | 12.29× | 6.99× | 2.11× | 1.15× |
+| Best | 79.78× | 18.42× | 723.63× | 533.68× | 26.94× | 4.61× |
+| First Correct 中位 | 1.0 | 1.0 | 1.0 | 1.0 | 2.0 | 1.0 |
+| Refine Gain 中位 | 1.29× | 1.97× | 1.34× | 3.34× | 1.16× | 1.28× |
+
+四条跨 level 的稳定规律：
+
+1. **正确性不是瓶颈**：三级六列全部 100%。真正拉开差距的是"快不快"和"第几次才对"。
+2. **Triton 每一级都优于 HIP**（geomean 1.82/1.13、1.54/0.65、1.17/0.92），相对优势
+   1.6× → 2.4× → 1.27×：**L2（多算子小算子串联）差距最大，L3（大算子）收窄**。
+3. **优化空间随 level 单调收窄**：Triton 1.82 → 1.54 → 1.17，到 L3 中位只剩 1.01×。
+   上游 KernelBench 越往上，留给单 kernel 优化的余地越小。
+4. **迭代价值随 level 上升**：First Correct 中位 L1/L2 = 1.0、L3 = 2.0；HIP 侧 RG 从 1.28 到 3.34。
+   框架的 Plan/Debug 循环在复杂图上才有发挥空间。
+
+## 14. 不可判题清单（引用指标时必须说明）
+
+| level | 题 | 根因 | 判定证据 | 处置 |
+|---|---|---|---|---|
+| L2 | `66_Matmul_Dropout_Softmax` | 参考实现用 `nn.Dropout(0.2)` 且训练态，**每次 forward 重抽 mask**，而评测器在"参考一次、候选一次"之间不重置 RNG | root（脚手架直通，代码与参考逐字节相同）也判负，三个 trial 的 `max_difference` 3.22e-4 / 3.10e-4 / 3.80e-4 与候选完全一致；fp32 容差 1e-4 | 从分母剔除 |
+| L3 | `24_EfficientNetB2` | 参考实现大量 `nn.BatchNorm2d` 且训练态，**batch 统计归约在 ROCm 上非确定** | 同一模型、同一输入在 GPU 上连跑两次输出差 **0.29~0.39**；同权重下在 CPU 上**逐位相同**（排除权重/前向差异） | 从分母剔除 |
+
+两者共同点：**参考实现本身不确定**，在 1e-4 容差下任何候选（含 root）都不可能通过，
+所以它们测的不是候选能力。修法各有代价（`eval()` 改题意；`set_seed` 对手写 kernel 无效），
+本轮选择剔除并记录，不擅自改题。
+
+另有一类**环境缺口**（可修，不计入不可判）：L3 `48`/`49` 需要 `einops`，缺包会让参考加载为
+`None`（root 直接 `typeerror`）。已补进 §2 的前置条件。
+
